@@ -30,13 +30,14 @@ pub async fn run_storage_contract(
     label_filter_hit(metrics.as_ref()).await?;
     label_filter_miss(metrics.as_ref()).await?;
     time_range_empty(metrics.as_ref()).await?;
-    // Remote engines prune with an asynchronous, uncapped mutation, so only the embedded
-    // engines can assert exact bounded results here.
+    // Remote engines prune and delete with an asynchronous, uncapped mutation, so only the
+    // embedded engines can assert exact bounded results here.
     if matches!(
         events.engine_type(),
         StorageEngineType::Mem | StorageEngineType::Sqlite
     ) {
         event_prune(events.as_ref()).await?;
+        event_delete_where(events.as_ref()).await?;
     }
     if matches!(
         metrics.engine_type(),
@@ -586,6 +587,62 @@ async fn event_prune(events: &dyn EventStorageBackend) -> Result<()> {
     let kept = events.query_rows(rows("contract_prune")).await?;
     assert_eq!(kept.len(), 1, "recent row survives prune");
     let other = events.query_rows(rows("contract_prune_other")).await?;
+    assert_eq!(other.len(), 1, "other table untouched");
+    Ok(())
+}
+
+async fn event_delete_where(events: &dyn EventStorageBackend) -> Result<()> {
+    let now = Utc::now();
+    for i in 0..3 {
+        events
+            .append_row(
+                "contract_delete",
+                &json!({"viewer_key": "viewer-a", "path": "/a"}),
+                now - Duration::minutes(10 - i),
+                None,
+            )
+            .await?;
+    }
+    events
+        .append_row(
+            "contract_delete",
+            &json!({"viewer_key": "viewer-b", "path": "/b"}),
+            now - Duration::minutes(20),
+            None,
+        )
+        .await?;
+    events
+        .append_row(
+            "contract_delete_other",
+            &json!({"viewer_key": "viewer-a", "path": "/a"}),
+            now,
+            None,
+        )
+        .await?;
+
+    let viewer_a = GridFilterModel {
+        items: vec![GridFilterItem {
+            field: "viewer_key".into(),
+            operator: GridFilterOperator::Equals,
+            value: json!("viewer-a"),
+        }],
+        ..Default::default()
+    };
+    let first = events.delete_where("contract_delete", &viewer_a, 2).await?;
+    assert_eq!((first.deleted, first.more), (2, true), "capped delete");
+    let second = events.delete_where("contract_delete", &viewer_a, 2).await?;
+    assert_eq!((second.deleted, second.more), (1, false), "final delete");
+
+    let rows = |table: &str| EventsQueryFilter {
+        table: table.into(),
+        start: Some(now - Duration::hours(1)),
+        end: Some(now + Duration::seconds(1)),
+        ..Default::default()
+    };
+    let kept = events.query_rows(rows("contract_delete")).await?;
+    assert_eq!(kept.len(), 1, "other viewer's row survives");
+    assert_eq!(kept[0].fields["viewer_key"], "viewer-b");
+    let other = events.query_rows(rows("contract_delete_other")).await?;
     assert_eq!(other.len(), 1, "other table untouched");
     Ok(())
 }

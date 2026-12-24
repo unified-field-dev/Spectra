@@ -14,6 +14,9 @@ yanked = "deny"
 # Transitive via clickhouse 0.15 → polonius-the-crab → paste (unmaintained; no safe upgrade).
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but required transitively by clickhouse 0.15" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, no safe upgrade; temporary until a replacement lands (security:RUSTSEC-2026-0543)" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38 is pinned by rusqlite 0.40; fix needs >=0.39 via a rusqlite bump; temporary (security:RUSTSEC-2026-0459)" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x AVX-512 backend only (nightly); no 4.x fix, needs 5.1 via dependents (security:RUSTSEC-2026-0620)" },
 ]
 
 [licenses]

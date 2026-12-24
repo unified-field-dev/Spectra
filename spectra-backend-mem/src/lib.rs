@@ -16,9 +16,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use spectra_core::{
-    aggregate_event_rows, EventAggregateResult, EventRow, EventStorageBackend,
-    EventsAggregateFilter, EventsQueryFilter, LabelMatcher, MetricPoint, MetricsQueryRange,
-    MetricsStorageBackend, PruneOutcome, Result, StorageEngineType, StorageStats,
+    aggregate_event_rows, row_matches_filter, EventAggregateResult, EventRow, EventStorageBackend,
+    EventsAggregateFilter, EventsQueryFilter, GridFilterModel, LabelMatcher, MetricPoint,
+    MetricsQueryRange, MetricsStorageBackend, PruneOutcome, Result, StorageEngineType,
+    StorageStats,
 };
 
 /// Non-durable in-memory metrics storage.
@@ -178,10 +179,20 @@ fn drain_oldest<T>(
     ts_of: impl Fn(&T) -> DateTime<Utc>,
     before: DateTime<Utc>,
 ) -> u64 {
+    drain_oldest_matching(rows, max_rows, &ts_of, |r| ts_of(r) < before)
+}
+
+/// Removes up to `max_rows` entries for which `matches` holds, oldest first; returns the count.
+fn drain_oldest_matching<T>(
+    rows: &mut Vec<T>,
+    max_rows: u32,
+    ts_of: impl Fn(&T) -> DateTime<Utc>,
+    matches: impl Fn(&T) -> bool,
+) -> u64 {
     let mut stale: Vec<(DateTime<Utc>, usize)> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| ts_of(r) < before)
+        .filter(|(_, r)| matches(r))
         .map(|(i, r)| (ts_of(r), i))
         .collect();
     stale.sort();
@@ -361,6 +372,33 @@ impl EventStorageBackend for MemEventsBackend {
             return Ok(PruneOutcome::default());
         };
         let deleted = drain_oldest(rows, max_rows, |r| r.ts, before);
+        Ok(PruneOutcome::capped(deleted, max_rows))
+    }
+
+    async fn delete_where(
+        &self,
+        table: &str,
+        filter: &GridFilterModel,
+        max_rows: u32,
+    ) -> Result<PruneOutcome> {
+        let mut guard = self.rows.write();
+        let Some(rows) = guard.get_mut(table) else {
+            return Ok(PruneOutcome::default());
+        };
+        let deleted = drain_oldest_matching(
+            rows,
+            max_rows,
+            |r| r.ts,
+            |r| {
+                row_matches_filter(
+                    &EventRow {
+                        ts: r.ts,
+                        fields: r.fields.clone(),
+                    },
+                    filter,
+                )
+            },
+        );
         Ok(PruneOutcome::capped(deleted, max_rows))
     }
 }

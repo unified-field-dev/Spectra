@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use spectra_core::{
     aggregate_event_rows, aggregate_rows_to_result, pivot_from_cells, Error, EventAggregateResult,
     EventExploreView, EventRow, EventStorageBackend, EventWriteRow, EventsAggregateFilter,
-    EventsQueryFilter, PivotCell, PruneOutcome, Result, StorageEngineType, StorageStats,
-    PIVOT_BLANK_LABEL,
+    EventsQueryFilter, GridFilterModel, PivotCell, PruneOutcome, Result, StorageEngineType,
+    StorageStats, PIVOT_BLANK_LABEL,
 };
 
 use crate::client::{
@@ -160,6 +160,38 @@ impl EventStorageBackend for RemoteEventsBackend {
                     .execute(&format!(
                         "ALTER TABLE spectra_events DELETE \
                          WHERE table_name = '{table}' AND ts < '{cutoff}'"
+                    ))
+                    .await?;
+                Ok(PruneOutcome::default())
+            }
+        }
+    }
+
+    async fn delete_where(
+        &self,
+        table: &str,
+        filter: &GridFilterModel,
+        max_rows: u32,
+    ) -> Result<PruneOutcome> {
+        match &self.inner {
+            EventsInner::Mem(store) => Ok(PruneOutcome::capped(
+                store.delete_events_where(table, filter, max_rows),
+                max_rows,
+            )),
+            EventsInner::Remote(client) => {
+                spectra_core::validate_spectra_ident(table)?;
+                let extra = query_sql::filter_where_clause(filter)?;
+                if extra.is_empty() {
+                    return Err(Error::Config(format!(
+                        "delete_where on {table} needs a filter; an empty one would delete every row"
+                    )));
+                }
+                // Like `prune_before`, a ClickHouse mutation has no row cap and reports no
+                // count, so `max_rows` does not apply and the outcome is always empty.
+                let table = query_sql::escape_str(table)?;
+                client
+                    .execute(&format!(
+                        "ALTER TABLE spectra_events DELETE WHERE table_name = '{table}'{extra}"
                     ))
                     .await?;
                 Ok(PruneOutcome::default())

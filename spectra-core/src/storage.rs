@@ -370,6 +370,31 @@ pub trait EventStorageBackend: Send + Sync {
         Ok(PruneOutcome::default())
     }
 
+    /// Deletes up to `max_rows` rows of `table` that match `filter`, oldest first.
+    ///
+    /// Use it to remove one person's rows on request, for example every row whose
+    /// `viewer_key` equals theirs. The filter uses the same semantics as
+    /// [`EventsQueryFilter::filter`] in [`Self::query_rows`]. Callers loop while
+    /// [`PruneOutcome::more`] is set. Go through [`crate::SpectraRouter::delete_events`],
+    /// which refuses an empty filter; a backend deletes every row of `table` when given one.
+    ///
+    /// # Errors
+    ///
+    /// The default returns [`crate::Error::Config`], so a store that cannot delete by
+    /// filter says so instead of silently keeping the rows. Adapters return an error when
+    /// the backing store fails.
+    async fn delete_where(
+        &self,
+        _table: &str,
+        _filter: &crate::query::GridFilterModel,
+        _max_rows: u32,
+    ) -> Result<PruneOutcome> {
+        Err(crate::Error::Config(format!(
+            "delete_where is not supported by the {:?} event backend",
+            self.engine_type()
+        )))
+    }
+
     /// Batch append event rows (default: per-row dispatch).
     async fn append_rows_batch(&self, rows: &[EventWriteRow]) -> Result<()> {
         for row in rows {
@@ -422,6 +447,16 @@ impl EventStorageBackend for NoOpEventBackend {
         _: Option<&str>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Stores nothing, so there is nothing to delete.
+    async fn delete_where(
+        &self,
+        _: &str,
+        _: &crate::query::GridFilterModel,
+        _: u32,
+    ) -> Result<PruneOutcome> {
+        Ok(PruneOutcome::default())
     }
 }
 

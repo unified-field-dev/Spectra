@@ -5,7 +5,8 @@ use parking_lot::RwLock;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use spectra_core::{
-    EventRow, EventsQueryFilter, LabelMatcher, MetricPoint, MetricsQueryRange, Result, StorageStats,
+    row_matches_filter, EventRow, EventsQueryFilter, GridFilterModel, LabelMatcher, MetricPoint,
+    MetricsQueryRange, Result, StorageStats,
 };
 
 #[derive(Default)]
@@ -129,6 +130,29 @@ impl MemStore {
         remove_indices(&mut guard, stale)
     }
 
+    /// Removes up to `max_rows` rows of `table` matching `filter`, oldest first.
+    pub fn delete_events_where(&self, table: &str, filter: &GridFilterModel, max_rows: u32) -> u64 {
+        let mut guard = self.events.write();
+        let mut picked: Vec<(DateTime<Utc>, usize)> = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.table == table
+                    && row_matches_filter(
+                        &EventRow {
+                            ts: e.ts,
+                            fields: e.fields.clone(),
+                        },
+                        filter,
+                    )
+            })
+            .map(|(i, e)| (e.ts, i))
+            .collect();
+        picked.sort();
+        picked.truncate(max_rows as usize);
+        remove_indices(&mut guard, picked)
+    }
+
     pub fn append_row(&self, table: &str, fields: &Value, ts: DateTime<Utc>) -> Result<()> {
         self.events.write().push(StoredEvent {
             table: table.to_string(),
@@ -226,6 +250,40 @@ mod tests {
             .record_counter("m", &json!({}), 1, old)
             .expect("write");
         assert_eq!(store.prune_metrics(cutoff, 5), 1);
+    }
+
+    #[test]
+    fn delete_where_respects_filter_cap_and_table() {
+        let store = MemStore::new();
+        let now = Utc::now();
+        for _ in 0..3 {
+            store
+                .append_row("a", &json!({"viewer_key": "v1"}), now)
+                .expect("write");
+        }
+        store
+            .append_row("a", &json!({"viewer_key": "v2"}), now)
+            .expect("write");
+        store
+            .append_row("b", &json!({"viewer_key": "v1"}), now)
+            .expect("write");
+        let v1 = GridFilterModel {
+            items: vec![spectra_core::GridFilterItem {
+                field: "viewer_key".into(),
+                operator: spectra_core::GridFilterOperator::Equals,
+                value: json!("v1"),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(store.delete_events_where("a", &v1, 2), 2);
+        assert_eq!(store.delete_events_where("a", &v1, 2), 1);
+        assert_eq!(store.delete_events_where("a", &v1, 2), 0);
+        let left = store.query_rows(EventsQueryFilter {
+            table: "a".into(),
+            ..Default::default()
+        });
+        assert_eq!(left.expect("query").len(), 1, "v2 row survives");
+        assert_eq!(store.delete_events_where("b", &v1, 2), 1);
     }
 
     #[test]

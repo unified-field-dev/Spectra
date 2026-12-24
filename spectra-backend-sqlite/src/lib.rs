@@ -18,9 +18,10 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use spectra_core::{
-    aggregate_event_rows, Error, EventAggregateResult, EventRow, EventStorageBackend,
-    EventsAggregateFilter, EventsQueryFilter, LabelMatcher, MetricPoint, MetricsQueryRange,
-    MetricsStorageBackend, PruneOutcome, Result, StorageEngineType, StorageStats,
+    aggregate_event_rows, row_matches_filter, Error, EventAggregateResult, EventRow,
+    EventStorageBackend, EventsAggregateFilter, EventsQueryFilter, GridFilterModel, LabelMatcher,
+    MetricPoint, MetricsQueryRange, MetricsStorageBackend, PruneOutcome, Result, StorageEngineType,
+    StorageStats,
 };
 
 const METRICS_DDL: &str = r"
@@ -484,6 +485,68 @@ impl EventStorageBackend for SqliteEventsBackend {
                 )
                 .map_err(map_sqlite)?;
             Ok(PruneOutcome::capped(deleted as u64, max_rows))
+        })
+        .await
+        .map_err(map_join)?
+    }
+
+    #[tracing::instrument(name = "spectra.sqlite.delete_where", skip(self, filter))]
+    async fn delete_where(
+        &self,
+        table: &str,
+        filter: &GridFilterModel,
+        max_rows: u32,
+    ) -> Result<PruneOutcome> {
+        let conn = Arc::clone(&self.conn);
+        let table = table.to_string();
+        let filter = filter.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock();
+            let tx = conn.transaction().map_err(map_sqlite)?;
+            // The grid filter matches JSON fields in Rust (as `query_rows` does), so pick
+            // the row ids here and delete them by id in the same transaction.
+            let mut doomed: Vec<i64> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT rowid, fields, ts FROM spectra_events \
+                         WHERE table_name = ?1 ORDER BY ts",
+                    )
+                    .map_err(map_sqlite)?;
+                let rows = stmt
+                    .query_map(params![table], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(map_sqlite)?;
+                for row in rows {
+                    if doomed.len() >= max_rows as usize {
+                        break;
+                    }
+                    let (rowid, fields, ts) = row.map_err(map_sqlite)?;
+                    let event = EventRow {
+                        ts: parse_ts(&ts)?,
+                        fields: serde_json::from_str(&fields)?,
+                    };
+                    if row_matches_filter(&event, &filter) {
+                        doomed.push(rowid);
+                    }
+                }
+            }
+            let mut deleted = 0u64;
+            {
+                let mut delete = tx
+                    .prepare("DELETE FROM spectra_events WHERE rowid = ?1")
+                    .map_err(map_sqlite)?;
+                for rowid in &doomed {
+                    deleted += delete.execute(params![rowid]).map_err(map_sqlite)? as u64;
+                }
+            }
+            tx.commit().map_err(map_sqlite)?;
+            Ok(PruneOutcome::capped(deleted, max_rows))
         })
         .await
         .map_err(map_join)?

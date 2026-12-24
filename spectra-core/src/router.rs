@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::RwLock;
 
 use crate::error::Result;
-use crate::query::EventAggregateResult;
+use crate::query::{EventAggregateResult, GridFilterModel};
 use crate::storage::{
     EventsAggregateFilter, EventsQueryFilter, MetricsQueryRange, NoOpEventBackend,
     NoOpMetricsBackend, SharedEventBackend, SharedMetricsBackend,
@@ -176,6 +176,61 @@ impl SpectraRouter {
         backend.query_aggregate(filter).await
     }
 
+    /// Deletes up to `max_rows` rows of `table` matching `filter` through the resolved
+    /// backend, oldest first. Loop while [`crate::PruneOutcome::more`] is set.
+    ///
+    /// Use it to delete one person's rows on request:
+    ///
+    /// ```rust
+    /// # async fn demo(router: &spectra_core::SpectraRouter) -> spectra_core::Result<()> {
+    /// use spectra_core::{GridFilterItem, GridFilterModel, GridFilterOperator};
+    ///
+    /// let filter = GridFilterModel {
+    ///     items: vec![GridFilterItem {
+    ///         field: "viewer_key".into(),
+    ///         operator: GridFilterOperator::Equals,
+    ///         value: "user-123".into(),
+    ///     }],
+    ///     ..Default::default()
+    /// };
+    /// while router
+    ///     .delete_events("uf_apps_page_view_log", &filter, 5000)
+    ///     .await?
+    ///     .more
+    /// {}
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Config`] when the table or a filter field is not a valid
+    /// Spectra identifier, or when `filter` has no items and no quick-filter values (that
+    /// would delete the whole table; use [`crate::EventStorageBackend::prune_before`] for
+    /// age-based cleanup). Otherwise returns the backend's error, including the default
+    /// "not supported" error from a backend that cannot delete by filter.
+    pub async fn delete_events(
+        &self,
+        table: &str,
+        filter: &GridFilterModel,
+        max_rows: u32,
+    ) -> Result<crate::PruneOutcome> {
+        crate::validate_spectra_ident(table)?;
+        for item in &filter.items {
+            if item.field != "ts" {
+                crate::validate_spectra_ident(&item.field)?;
+            }
+        }
+        if filter.items.is_empty() && filter.quick_filter_values.is_empty() {
+            return Err(crate::Error::Config(format!(
+                "delete_events on {table} needs a filter; an empty one would delete every row"
+            )));
+        }
+        self.resolve_event(table)
+            .delete_where(table, filter, max_rows)
+            .await
+    }
+
     /// Installs a router as the process-global instance (call once).
     pub fn set_global(router: Arc<Self>) {
         let _ = GLOBAL_ROUTER.set(router);
@@ -317,5 +372,64 @@ mod tests {
             }))
             .expect_err("invalid filter field");
         assert!(matches!(err, Error::Config(_)));
+    }
+
+    fn viewer_filter(field: &str) -> crate::GridFilterModel {
+        crate::GridFilterModel {
+            items: vec![crate::GridFilterItem {
+                field: field.into(),
+                operator: crate::GridFilterOperator::Equals,
+                value: json!("user-a"),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_events_refuses_an_empty_filter_sad() {
+        let router = SpectraRouter::new();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let err = rt
+            .block_on(router.delete_events("req_log", &crate::GridFilterModel::default(), 10))
+            .expect_err("empty filter must not delete the table");
+        assert!(err.to_string().contains("needs a filter"), "{err}");
+    }
+
+    #[test]
+    fn delete_events_rejects_bad_table_and_field_sad() {
+        let router = SpectraRouter::new();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        assert!(rt
+            .block_on(router.delete_events("bad name;", &viewer_filter("viewer_key"), 10))
+            .is_err());
+        assert!(rt
+            .block_on(router.delete_events("req_log", &viewer_filter("msg; DROP"), 10))
+            .is_err());
+    }
+
+    #[test]
+    fn delete_events_reports_a_backend_that_cannot_delete_sad() {
+        let router = SpectraRouter::new();
+        router.register_event_backend(
+            "req_log",
+            Arc::new(CountingEventBackend {
+                appends: AtomicU32::new(0),
+            }),
+        );
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let err = rt
+            .block_on(router.delete_events("req_log", &viewer_filter("viewer_key"), 10))
+            .expect_err("default delete_where must not pretend to delete");
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn delete_events_on_the_noop_default_deletes_nothing_happy_path() {
+        let router = SpectraRouter::new();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let outcome = rt
+            .block_on(router.delete_events("req_log", &viewer_filter("viewer_key"), 10))
+            .expect("noop delete");
+        assert_eq!(outcome, crate::PruneOutcome::default());
     }
 }
